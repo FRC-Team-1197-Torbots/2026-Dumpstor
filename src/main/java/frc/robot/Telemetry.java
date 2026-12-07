@@ -19,11 +19,14 @@ import org.wpilib.util.Color;
 import org.wpilib.util.Color8Bit;
 
 public class Telemetry {
+    private static final double DASHBOARD_PUBLISH_PERIOD_SEC = 0.02; // 50 Hz cap for NT/Telemetry
+
     private final double MaxSpeed;
+    private double lastDashboardPublishTimeSec = Double.NEGATIVE_INFINITY;
 
     /**
      * Construct a telemetry object, with the specified max speed of the robot
-     * 
+     *
      * @param maxSpeed Maximum speed in meters per second
      */
     public Telemetry(double maxSpeed) {
@@ -84,6 +87,21 @@ public class Telemetry {
 
     /** Accept the swerve drive state and telemeterize it to SmartDashboard and SignalLogger. */
     public void telemeterize(SwerveDriveState state) {
+        /* Write high-rate swerve state directly to SignalLogger (.hoot) */
+        SignalLogger.writeStruct("DriveState/Pose", Pose2d.struct, state.Pose);
+        SignalLogger.writeStruct("DriveState/Speeds", ChassisVelocities.struct, state.Velocity);
+        SignalLogger.writeStructArray("DriveState/ModuleStates", SwerveModuleVelocity.struct, state.ModuleVelocities);
+        SignalLogger.writeStructArray("DriveState/ModuleTargets", SwerveModuleVelocity.struct, state.ModuleTargets);
+        SignalLogger.writeStructArray("DriveState/ModulePositions", SwerveModulePosition.struct, state.ModulePositions);
+        SignalLogger.writeDouble("DriveState/OdometryPeriod", state.OdometryPeriod, "seconds");
+        SignalLogger.writeInteger("DriveState/FailedDaqs", state.FailedDaqs);
+
+        // Throttle NetworkTables and WPILib Telemetry updates to 50 Hz off the 250 Hz odometry bursts
+        if (state.Timestamp - lastDashboardPublishTimeSec < DASHBOARD_PUBLISH_PERIOD_SEC) {
+            return;
+        }
+        lastDashboardPublishTimeSec = state.Timestamp;
+
         /* Telemeterize the swerve drive state */
         drivePose.set(state.Pose);
         driveSpeeds.set(state.Velocity);
@@ -93,15 +111,6 @@ public class Telemetry {
         driveTimestamp.set(state.Timestamp);
         driveOdometryFrequency.set(1.0 / state.OdometryPeriod);
 
-        /* Also write to log file */
-        SignalLogger.writeStruct("DriveState/Pose", Pose2d.struct, state.Pose);
-        SignalLogger.writeStruct("DriveState/Speeds", ChassisVelocities.struct, state.Velocity);
-        SignalLogger.writeStructArray("DriveState/ModuleStates", SwerveModuleVelocity.struct, state.ModuleVelocities);
-        SignalLogger.writeStructArray("DriveState/ModuleTargets", SwerveModuleVelocity.struct, state.ModuleTargets);
-        SignalLogger.writeStructArray("DriveState/ModulePositions", SwerveModulePosition.struct, state.ModulePositions);
-        SignalLogger.writeDouble("DriveState/OdometryPeriod", state.OdometryPeriod, "seconds");
-        SignalLogger.writeInteger("DriveState/FailedDaqs", state.FailedDaqs);
-
         /* Telemeterize the pose to a Field2d */
         fieldTypePub.set("Field2d");
 
@@ -110,15 +119,17 @@ public class Telemetry {
         m_poseArray[2] = state.Pose.getRotation().getDegrees();
         fieldPub.set(m_poseArray);
 
-        // Simple Telemetry prints for easy vision debugging
         org.wpilib.telemetry.Telemetry.log("Robot Pose X", state.Pose.getX());
         org.wpilib.telemetry.Telemetry.log("Robot Pose Y", state.Pose.getY());
         org.wpilib.telemetry.Telemetry.log("Robot Pose Rotation", state.Pose.getRotation().getDegrees());
 
-        // Distance to 2026 Hubs
-        double distToBlueHub = state.Pose.getTranslation().getDistance(frc.robot.Constants.FieldConstants.BlueTargetPose.getTranslation());
-        double distToRedHub = state.Pose.getTranslation().getDistance(frc.robot.Constants.FieldConstants.RedTargetPose.getTranslation());
-        
+        double distToBlueHub = state.Pose.getTranslation().getDistance(
+            frc.robot.Constants.FieldConstants.BlueTargetPose.getTranslation()
+        );
+        double distToRedHub = state.Pose.getTranslation().getDistance(
+            frc.robot.Constants.FieldConstants.RedTargetPose.getTranslation()
+        );
+
         org.wpilib.telemetry.Telemetry.log("Distance To Blue Hub", distToBlueHub);
         org.wpilib.telemetry.Telemetry.log("Distance To Red Hub", distToRedHub);
 

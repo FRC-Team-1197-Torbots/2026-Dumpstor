@@ -6,9 +6,14 @@ import java.util.Optional;
 import java.util.function.Supplier;
 import com.ctre.phoenix6.SignalLogger;
 import com.ctre.phoenix6.Utils;
+import com.ctre.phoenix6.configs.CurrentLimitsConfigs;
 import com.ctre.phoenix6.swerve.SwerveDrivetrainConstants;
+import com.ctre.phoenix6.swerve.SwerveModule.DriveRequestType;
 import com.ctre.phoenix6.swerve.SwerveModuleConstants;
 import com.ctre.phoenix6.swerve.SwerveRequest;
+import frc.robot.generated.TunerConstants;
+import frc.robot.power.PowerManager;
+import frc.robot.power.PowerPriority;
 import org.wpilib.driverstation.internal.DriverStationBackend;
 import org.wpilib.math.linalg.Matrix;
 import org.wpilib.math.geometry.Pose2d;
@@ -240,8 +245,9 @@ public class CommandSwerveDrivetrain extends TunerSwerveDrivetrain implements Su
     }
 
     public void setupPathPlanner() {
-        // This is a SwerveRequest to drive the robot based on ChassisVelocities from PathPlanner
-        final SwerveRequest.ApplyRobotVelocity autoRequest = new SwerveRequest.ApplyRobotVelocity();
+        // Closed-loop velocity + PathPlanner wheel-force feedforwards
+        final SwerveRequest.ApplyRobotVelocity autoRequest = new SwerveRequest.ApplyRobotVelocity()
+            .withDriveRequestType(DriveRequestType.Velocity);
 
         try {
             com.pathplanner.lib.config.RobotConfig config = com.pathplanner.lib.config.RobotConfig.fromGUISettings();
@@ -250,7 +256,12 @@ public class CommandSwerveDrivetrain extends TunerSwerveDrivetrain implements Su
                 () -> this.getState().Pose, // Pose supplier
                 this::resetPose, // Pose setter
                 () -> this.getState().Velocity, // ChassisVelocities supplier (robot relative)
-                (velocities, feedforwards) -> this.setControl(autoRequest.withVelocity(velocities)), // Drive robot relative
+                (velocities, feedforwards) -> this.setControl(
+                    autoRequest
+                        .withVelocity(velocities)
+                        .withWheelForceFeedforwardsX(feedforwards.robotRelativeForcesXNewtons())
+                        .withWheelForceFeedforwardsY(feedforwards.robotRelativeForcesYNewtons())
+                ),
                 new com.pathplanner.lib.controllers.PPHolonomicDriveController(
                     new com.pathplanner.lib.config.PIDConstants(5.0, 0.0, 0.0), // Translation PID constants
                     new com.pathplanner.lib.config.PIDConstants(5.0, 0.0, 0.0)  // Rotation PID constants
@@ -268,6 +279,47 @@ public class CommandSwerveDrivetrain extends TunerSwerveDrivetrain implements Su
             );
         } catch (Exception e) {
             org.wpilib.driverstation.internal.DriverStationBackend.reportError("Failed to load PathPlanner config", e.getStackTrace());
+        }
+    }
+
+    /** Registers all 4 swerve modules' drive and steer TalonFXs with {@link PowerManager}. */
+    public void registerWithPowerManager(PowerManager powerManager) {
+        String[] moduleNames = {"FL", "FR", "BL", "BR"};
+        CurrentLimitsConfigs driveBaseLimits = new CurrentLimitsConfigs()
+            .withSupplyCurrentLimitEnable(true)
+            .withSupplyCurrentLimit(TunerConstants.kDriveSupplyCurrentLimitAmps)
+            .withSupplyCurrentLowerLimit(TunerConstants.kDriveSupplyCurrentLowerLimitAmps)
+            .withSupplyCurrentLowerTime(TunerConstants.kDriveSupplyCurrentLowerTimeSec)
+            .withStatorCurrentLimitEnable(true)
+            .withStatorCurrentLimit(TunerConstants.getDriveStatorCurrentLimitAmps());
+
+        CurrentLimitsConfigs steerBaseLimits = new CurrentLimitsConfigs()
+            .withSupplyCurrentLimitEnable(true)
+            .withSupplyCurrentLimit(TunerConstants.kSteerSupplyCurrentLimitAmps)
+            .withSupplyCurrentLowerLimit(TunerConstants.kSteerSupplyCurrentLowerLimitAmps)
+            .withSupplyCurrentLowerTime(TunerConstants.kSteerSupplyCurrentLowerTimeSec)
+            .withStatorCurrentLimitEnable(true)
+            .withStatorCurrentLimit(TunerConstants.kSteerStatorCurrentLimitAmps);
+
+        var modules = getModules();
+        for (int i = 0; i < modules.length; i++) {
+            String modName = i < moduleNames.length ? moduleNames[i] : ("Mod" + i);
+            powerManager.registerTalonFX(
+                "Drivetrain",
+                modName + "_Drive",
+                modules[i].getDriveMotor(),
+                PowerPriority.CRITICAL,
+                driveBaseLimits,
+                true
+            );
+            powerManager.registerTalonFX(
+                "Drivetrain",
+                modName + "_Steer",
+                modules[i].getSteerMotor(),
+                PowerPriority.CRITICAL,
+                steerBaseLimits,
+                true
+            );
         }
     }
 

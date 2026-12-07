@@ -1,38 +1,55 @@
 package frc.robot.commands;
 
-import org.wpilib.command2.Command;
-import org.wpilib.system.Timer;
+import frc.robot.Constants.IntakeConstants;
 import frc.robot.Constants.ShooterConstants;
 import frc.robot.subsystems.TorbotsSubsystems.Drum;
 import frc.robot.subsystems.TorbotsSubsystems.Floor;
 import frc.robot.subsystems.TorbotsSubsystems.Intake;
 import frc.robot.subsystems.TorbotsSubsystems.Kicker;
+import org.wpilib.command2.Command;
+import org.wpilib.system.Timer;
+import org.wpilib.telemetry.Telemetry;
 
 public class ShootCommand extends Command {
+    private static final double RPS_TOLERANCE = 2.0;
+
     private final Drum drum;
     private final Floor floor;
     private final Kicker kicker;
     private final Intake intake;
     private final double targetRPS;
+    private final double timeoutSeconds;
 
-    // Tolerance in RPS. Adjust this to be tighter or looser depending on how
-    // quickly
-    // the flywheels recover and how precise you need the shot.
-    private static final double RPS_TOLERANCE = 2.0;
+    private boolean isShooting = false;
+    private final Timer timeoutTimer = new Timer();
 
+    /** Teleop constructor (runs until canceled). */
     public ShootCommand(Drum drum, Floor floor, Kicker kicker, Intake intake, double targetRPS) {
+        this(drum, floor, kicker, intake, targetRPS, 0.0);
+    }
+
+    /**
+     * Constructs a ShootCommand with an optional finite duration (seconds).
+     * Pass {@code <= 0} to run continuously until canceled.
+     */
+    public ShootCommand(
+        Drum drum,
+        Floor floor,
+        Kicker kicker,
+        Intake intake,
+        double targetRPS,
+        double timeoutSeconds
+    ) {
         this.drum = drum;
         this.floor = floor;
         this.kicker = kicker;
         this.intake = intake;
         this.targetRPS = targetRPS;
+        this.timeoutSeconds = timeoutSeconds;
 
-        // Ensure this command claims the subsystems so nothing else tries to use them
-        addRequirements(drum, floor, kicker, intake);
+        // Claim only intake rollers so operator deploy agitation can run concurrently without conflict
+        addRequirements(drum, floor, kicker, intake.getRollerSubsystem());
     }
-
-    private boolean isShooting = false;
-    private final Timer timeoutTimer = new Timer();
 
     @Override
     public void initialize() {
@@ -46,39 +63,35 @@ public class ShootCommand extends Command {
 
     @Override
     public void execute() {
-        // drum.setVelocityRPS(targetRPS);
+        double measuredRPS = drum.getVelocityRPS();
+        boolean atSpeed = Math.abs(measuredRPS - targetRPS) <= RPS_TOLERANCE;
 
-        org.wpilib.telemetry.Telemetry.log("Auto/isShooting", isShooting);
-        org.wpilib.telemetry.Telemetry.log("Auto/TargetRPS", targetRPS);
+        Telemetry.log("Shooter/IsShooting", isShooting);
+        Telemetry.log("Shooter/TargetRPS", targetRPS);
+        Telemetry.log("Shooter/MeasuredRPS", measuredRPS);
+        Telemetry.log("Shooter/AtTargetSpeed", atSpeed);
 
-        // If we reach speed or 1 second passes, latch the isShooting boolean to true forever (until
-        // command ends)
-        if (!isShooting && (Math.abs(drum.getVelocityRPS() - targetRPS) <= RPS_TOLERANCE)) { //|| timeoutTimer.hasElapsed(1.0))) {
+        if (!isShooting && (atSpeed || timeoutTimer.hasElapsed(ShooterConstants.kSpinupFallbackTimeoutSeconds))) {
             isShooting = true;
         }
 
         if (isShooting) {
-            // floor.setVoltage(ShooterConstants.kFloorFeedVoltage);
+            floor.setVoltage(ShooterConstants.kFloorFeedVoltage);
             kicker.setVoltage(ShooterConstants.kKickerFeedVoltage);
-            // Just feed the shooter using rollers
-            intake.setRollerVoltage(frc.robot.Constants.IntakeConstants.kIntakeRollerVoltage);
-            // intake.setDeployPosition(0.0);
+            intake.setRollerVoltage(IntakeConstants.kIntakeRollerVoltage);
         }
     }
 
     @Override
     public void end(boolean interrupted) {
-        // Turn everything off when the command finishes or is canceled
         floor.stop();
         kicker.stop();
         intake.stopRollers();
-        intake.setDeployPosition(frc.robot.Constants.IntakeConstants.kDeployTargetRots);
+        // Do not force intake deploy position on end; respect operator retract/agitate state.
     }
 
     @Override
     public boolean isFinished() {
-        // Shoot commands are typically held by a button and cancel when released.
-        // Return false so it runs continuously as long as the button is held.
-        return false;
+        return timeoutSeconds > 0.0 && timeoutTimer.hasElapsed(timeoutSeconds);
     }
 }

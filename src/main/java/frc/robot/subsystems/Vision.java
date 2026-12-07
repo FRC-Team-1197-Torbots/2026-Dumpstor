@@ -1,140 +1,194 @@
 package frc.robot.subsystems;
 
+import frc.robot.Constants.FieldConstants;
+import frc.robot.Constants.VisionConstants;
+import java.util.List;
 import java.util.Optional;
 import org.photonvision.EstimatedRobotPose;
 import org.photonvision.PhotonCamera;
 import org.photonvision.PhotonPoseEstimator;
+import org.photonvision.targeting.PhotonPipelineResult;
+import org.photonvision.targeting.PhotonTrackedTarget;
+import org.wpilib.command2.SubsystemBase;
 import org.wpilib.fields.Field;
 import org.wpilib.fields.Fields;
-import frc.robot.Constants.VisionConstants;
+import org.wpilib.math.geometry.Pose3d;
+import org.wpilib.math.linalg.VecBuilder;
+import org.wpilib.system.Timer;
+import org.wpilib.telemetry.Telemetry;
 
-public class Vision extends org.wpilib.command2.SubsystemBase {
-    private final PhotonCamera cam1;
-    private final PhotonCamera cam2;
-    private final PhotonCamera cam3;
-    private final PhotonCamera cam4;
+/**
+ * Multi-camera AprilTag vision subsystem supporting multi-tag primary estimation,
+ * ambiguity-filtered single-tag fallback, field-bounds outlier rejection, and telemetry.
+ */
+public class Vision extends SubsystemBase {
 
-    private final PhotonPoseEstimator poseEstimator1;
-    private final PhotonPoseEstimator poseEstimator2;
-    private final PhotonPoseEstimator poseEstimator3;
-    private final PhotonPoseEstimator poseEstimator4;
+    private record CameraUnit(
+        String name,
+        PhotonCamera camera,
+        PhotonPoseEstimator estimator
+    ) {}
 
+    private final List<CameraUnit> cameras;
+    private final CommandSwerveDrivetrain swerve;
     private Field fieldLayout;
 
-    private CommandSwerveDrivetrain swerve;
-
-    // private ArrayList<EstimatedRobotPose> poses = new ArrayList<>();
+    private final long[] acceptedCounts;
+    private final long[] rejectedCounts;
 
     public Vision(CommandSwerveDrivetrain drive) {
-        // Initialize cameras
-        cam1 = new PhotonCamera(VisionConstants.CAMERA_1_NAME);
-        cam2 = new PhotonCamera(VisionConstants.CAMERA_2_NAME);
-        cam3 = new PhotonCamera(VisionConstants.CAMERA_3_NAME);
-        cam4 = new PhotonCamera(VisionConstants.CAMERA_4_NAME);
+        this.swerve = drive;
 
-        // Load the field layout for the 2026 game using the updated v2027 method
         try {
             fieldLayout = Fields.DEFAULT_FIELD.loadField();
         } catch (Exception e) {
-            System.err.println("Failed to load AprilTag field layout! Vision pose estimation will not work.");
+            System.err.println("Failed to load AprilTag field layout! Vision pose estimation disabled.");
             e.printStackTrace();
+            fieldLayout = null;
         }
 
-        // Initialize pose estimators for each camera. v2027 removes PoseStrategy from constructor.
-        poseEstimator1 = new PhotonPoseEstimator(fieldLayout, VisionConstants.ROBOT_TO_CAM_1);
-        poseEstimator2 = new PhotonPoseEstimator(fieldLayout, VisionConstants.ROBOT_TO_CAM_2);
-        poseEstimator3 = new PhotonPoseEstimator(fieldLayout, VisionConstants.ROBOT_TO_CAM_3);
-        poseEstimator4 = new PhotonPoseEstimator(fieldLayout, VisionConstants.ROBOT_TO_CAM_4);
+        if (fieldLayout != null) {
+            cameras = List.of(
+                new CameraUnit(
+                    VisionConstants.CAMERA_1_NAME,
+                    new PhotonCamera(VisionConstants.CAMERA_1_NAME),
+                    new PhotonPoseEstimator(fieldLayout, VisionConstants.ROBOT_TO_CAM_1)
+                ),
+                new CameraUnit(
+                    VisionConstants.CAMERA_2_NAME,
+                    new PhotonCamera(VisionConstants.CAMERA_2_NAME),
+                    new PhotonPoseEstimator(fieldLayout, VisionConstants.ROBOT_TO_CAM_2)
+                ),
+                new CameraUnit(
+                    VisionConstants.CAMERA_3_NAME,
+                    new PhotonCamera(VisionConstants.CAMERA_3_NAME),
+                    new PhotonPoseEstimator(fieldLayout, VisionConstants.ROBOT_TO_CAM_3)
+                ),
+                new CameraUnit(
+                    VisionConstants.CAMERA_4_NAME,
+                    new PhotonCamera(VisionConstants.CAMERA_4_NAME),
+                    new PhotonPoseEstimator(fieldLayout, VisionConstants.ROBOT_TO_CAM_4)
+                )
+            );
+        } else {
+            cameras = List.of();
+        }
 
-        swerve = drive;
+        acceptedCounts = new long[cameras.size()];
+        rejectedCounts = new long[cameras.size()];
     }
 
     /**
-     * Gets the latest estimated robot pose from a specific camera.
-     * 
-     * =========================================================================
-     * INTEGRATION INSTRUCTIONS (Once physical cameras are hooked up):
-     * =========================================================================
-     * 1. In your Drivetrain subsystem (e.g., CommandSwerveDrivetrain), you likely have a
-     *    SwerveDrivePoseEstimator that tracks your odometry.
-     * 2. Inside the periodic() method of your Drivetrain, you should loop through
-     *    each camera (1 through 4) and call this method.
-     * 3. For each camera, if getEstimatedGlobalPose returns an Optional that is present:
-     *    a. Extract the result: EstimatedRobotPose visionPose = result.get();
-     *    b. Feed it to your drivetrain pose estimator:
-     *       poseEstimator.addVisionMeasurement(
-     *           visionPose.estimatedPose.toPose2d(),
-     *           visionPose.timestampSeconds
-     *       );
-     * 4. Optional but Recommended: Before adding the measurement, check the ambiguity 
-     *    or distance to the tags (accessible via visionPose.targetsUsed) and ignore 
-     *    frames that are too noisy or far away.
-     * =========================================================================
-     *
-     * @param cameraIndex The index of the camera (1 to 4)
-     * @return An Optional containing the EstimatedRobotPose if a valid target was seen, or empty if not.
+     * Estimates global pose for a 1-based camera index using multi-tag first and
+     * trig/lowest-ambiguity single-tag fallback.
      */
     public Optional<EstimatedRobotPose> getEstimatedGlobalPose(int cameraIndex) {
-        if (fieldLayout == null) return Optional.empty();
-
-        PhotonCamera cam;
-        PhotonPoseEstimator poseEstimator;
-
-        switch (cameraIndex) {
-            case 1: cam = cam1; poseEstimator = poseEstimator1; break;
-            case 2: cam = cam2; poseEstimator = poseEstimator2; break;
-            case 3: cam = cam3; poseEstimator = poseEstimator3; break;
-            case 4: cam = cam4; poseEstimator = poseEstimator4; break;
-            default: return Optional.empty();
+        int idx = cameraIndex - 1;
+        if (fieldLayout == null || idx < 0 || idx >= cameras.size()) {
+            return Optional.empty();
         }
+        return estimateFromCamera(cameras.get(idx));
+    }
 
-        var results = cam.getAllUnreadResults();
+    private Optional<EstimatedRobotPose> estimateFromCamera(CameraUnit unit) {
+        var results = unit.camera().getAllUnreadResults();
         if (results.isEmpty()) {
             return Optional.empty();
         }
 
-        // Return the pose estimation from the most recent frame in the queue
-        return poseEstimator.estimateCoprocMultiTagPose(results.get(results.size() - 1));
+        PhotonPipelineResult latest = results.get(results.size() - 1);
+        if (!latest.hasTargets()) {
+            return Optional.empty();
+        }
+
+        unit.estimator().addHeadingData(Timer.getTimestamp(), swerve.getState().Pose.getRotation());
+
+        Optional<EstimatedRobotPose> multiTag = unit.estimator().estimateCoprocMultiTagPose(latest);
+        if (multiTag.isPresent()) {
+            return multiTag;
+        }
+
+        // Fallback to single-tag pose estimation (trig solve with gyro heading, then lowest ambiguity)
+        Optional<EstimatedRobotPose> trigPose = unit.estimator().estimatePnpDistanceTrigSolvePose(latest);
+        if (trigPose.isPresent()) {
+            return trigPose;
+        }
+        return unit.estimator().estimateLowestAmbiguityPose(latest);
     }
 
-    public void periodic() {        
-        // poses.clear();
+    private boolean isValidEstimate(EstimatedRobotPose pose, double avgDistanceMeters) {
+        if (pose.targetsUsed.isEmpty()) {
+            return false;
+        }
+        Pose3d p3 = pose.estimatedPose;
+        if (p3.getX() < -VisionConstants.kFieldBorderMarginMeters
+            || p3.getX() > FieldConstants.FieldLength + VisionConstants.kFieldBorderMarginMeters
+            || p3.getY() < -VisionConstants.kFieldBorderMarginMeters
+            || p3.getY() > FieldConstants.FieldWidth + VisionConstants.kFieldBorderMarginMeters
+            || Math.abs(p3.getZ()) > VisionConstants.kMaxPoseZErrorMeters) {
+            return false;
+        }
 
-        for(int i = 1; i <= 4; i++) {
-            Optional<EstimatedRobotPose> poseOpt = getEstimatedGlobalPose(i);
-            if(poseOpt.isPresent()) {
-                EstimatedRobotPose pose = poseOpt.get();
-
-                // Base standard deviations for X, Y, and Theta
-                double xyStdDev = 0.5;
-                double thetaStdDev = 0.5;
-
-                // Multi-tag estimates are significantly more reliable, so we trust them more
-                if (pose.targetsUsed.size() > 1) {
-                    xyStdDev = 0.1;
-                    thetaStdDev = 0.2;
-                }
-
-                // Calculate average distance to all tags used in this estimation
-                double totalDistance = 0.0;
-                for (var target : pose.targetsUsed) {
-                    totalDistance += target.getBestCameraToTarget().getTranslation().getNorm();
-                }
-                double avgDistance = totalDistance / pose.targetsUsed.size();
-
-                // Scale the standard deviation by the distance squared.
-                // As the robot gets further from the tag, the noise increases exponentially,
-                // so this forces the Kalman filter to trust odometry more at long ranges.
-                xyStdDev = xyStdDev * Math.pow(avgDistance, 2.0);
-                thetaStdDev = thetaStdDev * Math.pow(avgDistance, 2.0);
-
-                // Add the vision measurement with our dynamically calculated standard deviations
-                swerve.addVisionMeasurement(
-                    pose.estimatedPose.toPose2d(), 
-                    pose.timestampSeconds,
-                    org.wpilib.math.linalg.VecBuilder.fill(xyStdDev, xyStdDev, thetaStdDev)
-                );                
+        int tagCount = pose.targetsUsed.size();
+        if (tagCount == 1) {
+            PhotonTrackedTarget target = pose.targetsUsed.get(0);
+            double ambiguity = target.getPoseAmbiguity();
+            if (ambiguity < 0.0 || ambiguity > VisionConstants.kMaxSingleTagAmbiguity) {
+                return false;
             }
-        }        
+            return avgDistanceMeters <= VisionConstants.kMaxSingleTagDistanceMeters;
+        }
+
+        return avgDistanceMeters <= VisionConstants.kMaxMultiTagDistanceMeters;
+    }
+
+    @Override
+    public void periodic() {
+        for (int i = 0; i < cameras.size(); i++) {
+            CameraUnit unit = cameras.get(i);
+            String prefix = "Vision/" + unit.name() + "/";
+            Telemetry.log(prefix + "Connected", unit.camera().isConnected());
+
+            Optional<EstimatedRobotPose> poseOpt = estimateFromCamera(unit);
+            if (poseOpt.isEmpty()) {
+                continue;
+            }
+
+            EstimatedRobotPose pose = poseOpt.get();
+            int tagCount = pose.targetsUsed.size();
+            double totalDistance = 0.0;
+            for (var target : pose.targetsUsed) {
+                totalDistance += target.getBestCameraToTarget().getTranslation().getNorm();
+            }
+            double avgDistance = totalDistance / Math.max(1, tagCount);
+
+            Telemetry.log(prefix + "LastTagCount", tagCount);
+            Telemetry.log(prefix + "AvgTagDist_m", avgDistance);
+
+            if (!isValidEstimate(pose, avgDistance)) {
+                rejectedCounts[i]++;
+                Telemetry.log(prefix + "RejectedCount", rejectedCounts[i]);
+                continue;
+            }
+
+            double xyStdDev;
+            double thetaStdDev;
+            if (tagCount > 1) {
+                xyStdDev = (0.10 * avgDistance * avgDistance) / tagCount;
+                thetaStdDev = 0.20 * avgDistance * avgDistance;
+            } else {
+                xyStdDev = 0.50 * avgDistance * avgDistance;
+                // Do not let noisy single-tag PnP heading pull the Pigeon2 gyro heading
+                thetaStdDev = VisionConstants.kSingleTagThetaStdDevRad;
+            }
+
+            swerve.addVisionMeasurement(
+                pose.estimatedPose.toPose2d(),
+                pose.timestampSeconds,
+                VecBuilder.fill(xyStdDev, xyStdDev, thetaStdDev)
+            );
+            acceptedCounts[i]++;
+            Telemetry.log(prefix + "AcceptedCount", acceptedCounts[i]);
+        }
     }
 }

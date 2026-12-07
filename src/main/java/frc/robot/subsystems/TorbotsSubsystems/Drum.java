@@ -1,9 +1,8 @@
 package frc.robot.subsystems.TorbotsSubsystems;
 
-import org.wpilib.command2.Command;
-import org.wpilib.command2.SubsystemBase;
-import org.wpilib.telemetry.Telemetry;
 import com.ctre.phoenix6.CANBus;
+import com.ctre.phoenix6.StatusCode;
+import com.ctre.phoenix6.configs.CurrentLimitsConfigs;
 import com.ctre.phoenix6.configs.TalonFXConfiguration;
 import com.ctre.phoenix6.controls.Follower;
 import com.ctre.phoenix6.controls.VelocityVoltage;
@@ -12,6 +11,13 @@ import com.ctre.phoenix6.hardware.TalonFX;
 import com.ctre.phoenix6.signals.MotorAlignmentValue;
 import com.ctre.phoenix6.signals.NeutralModeValue;
 import frc.robot.Constants.ShooterConstants;
+import frc.robot.power.LoadShedTier;
+import frc.robot.power.PowerManager;
+import frc.robot.power.PowerPriority;
+import org.wpilib.command2.Command;
+import org.wpilib.command2.SubsystemBase;
+import org.wpilib.driverstation.DriverStationErrors;
+import org.wpilib.telemetry.Telemetry;
 
 public class Drum extends SubsystemBase {
 
@@ -23,7 +29,9 @@ public class Drum extends SubsystemBase {
     private final VoltageOut voltageRequest = new VoltageOut(0);
     private final VelocityVoltage velocityRequest = new VelocityVoltage(0);
 
-    private double testKS = 0.0f;
+    private double testKS = 0.0;
+    private double targetRPS = 0.0;
+    private volatile LoadShedTier activeShedTier = LoadShedTier.NORMAL;
 
     public Drum() {
         Right1 = new TalonFX(ShooterConstants.CANDrumRight1, new CANBus(ShooterConstants.CANLOOP));
@@ -31,54 +39,110 @@ public class Drum extends SubsystemBase {
         Left1 = new TalonFX(ShooterConstants.CANDrumLeft1, new CANBus(ShooterConstants.CANLOOP));
         Left2 = new TalonFX(ShooterConstants.CANDrumLeft2, new CANBus(ShooterConstants.CANLOOP));
 
-        // General configuration applied to all 4 motors
         TalonFXConfiguration commonConfig = new TalonFXConfiguration();
         commonConfig.MotorOutput.NeutralMode = NeutralModeValue.Coast;
 
-        // Slot 0 default gains on the master
-        commonConfig.Slot0.kS = 7.5;
-        commonConfig.Slot0.kV = 0.0;
-        commonConfig.Slot0.kP = 0.7;
-        commonConfig.Slot0.kD = 0.0;
+        // Calibrated flywheel feedforward + feedback gains (fixes legacy 7.5V kS / 0.0 kV power drain)
+        commonConfig.Slot0.kS = ShooterConstants.kDrumKS;
+        commonConfig.Slot0.kV = ShooterConstants.kDrumKV;
+        commonConfig.Slot0.kP = ShooterConstants.kDrumKP;
+        commonConfig.Slot0.kD = ShooterConstants.kDrumKD;
 
-        // Flywheels take massive energy to spin up quickly. With 4 motors, a full unrestrained
-        // spin-up would draw >200A and cause a brownout. We cap the supply limit to 35-40A per motor
-        // (140-160A total) which a healthy battery can handle for the 1-2 second spin-up.
-        commonConfig.CurrentLimits.SupplyCurrentLimit = 35.0;
+        commonConfig.CurrentLimits.SupplyCurrentLimit = ShooterConstants.kDrumSupplyLimitAmps;
         commonConfig.CurrentLimits.SupplyCurrentLimitEnable = true;
-        
-        // Flywheels rarely stall, but if a game piece gets completely jammed, this protects the motors.
-        commonConfig.CurrentLimits.StatorCurrentLimit = 35.0;
+        commonConfig.CurrentLimits.SupplyCurrentLowerLimit = ShooterConstants.kDrumSupplyLowerLimitAmps;
+        commonConfig.CurrentLimits.SupplyCurrentLowerTime = ShooterConstants.kDrumSupplyLowerTimeSec;
+
+        commonConfig.CurrentLimits.StatorCurrentLimit = ShooterConstants.kDrumStatorLimitAmps;
         commonConfig.CurrentLimits.StatorCurrentLimitEnable = true;
 
-        Right1.getConfigurator().apply(commonConfig);
-        Right2.getConfigurator().apply(commonConfig);
-        Left1.getConfigurator().apply(commonConfig);
-        Left2.getConfigurator().apply(commonConfig);
+        applyConfigChecked(Right1, commonConfig, "Drum/Right1");
+        applyConfigChecked(Right2, commonConfig, "Drum/Right2");
+        applyConfigChecked(Left1, commonConfig, "Drum/Left1");
+        applyConfigChecked(Left2, commonConfig, "Drum/Left2");
 
-        // Configure followers to track Right1 (ID passed dynamically)
+        // Configure followers to track Right1
         Right2.setControl(new Follower(Right1.getDeviceID(), MotorAlignmentValue.Aligned));
         Left1.setControl(new Follower(Right1.getDeviceID(), MotorAlignmentValue.Opposed));
         Left2.setControl(new Follower(Right1.getDeviceID(), MotorAlignmentValue.Opposed));
     }
 
+    private static void applyConfigChecked(TalonFX motor, TalonFXConfiguration config, String label) {
+        StatusCode code = motor.getConfigurator().apply(config);
+        if (!code.isOK()) {
+            DriverStationErrors.reportWarning(
+                "Failed to configure " + label + " (ID " + motor.getDeviceID() + "): " + code,
+                false
+            );
+        }
+    }
+
+    /** Registers all 4 Drum motors and load-shedding listener with the portable {@link PowerManager}. */
+    public void registerWithPowerManager(PowerManager powerManager) {
+        CurrentLimitsConfigs baseLimits = new CurrentLimitsConfigs()
+            .withSupplyCurrentLimitEnable(true)
+            .withSupplyCurrentLimit(ShooterConstants.kDrumSupplyLimitAmps)
+            .withSupplyCurrentLowerLimit(ShooterConstants.kDrumSupplyLowerLimitAmps)
+            .withSupplyCurrentLowerTime(ShooterConstants.kDrumSupplyLowerTimeSec)
+            .withStatorCurrentLimitEnable(true)
+            .withStatorCurrentLimit(ShooterConstants.kDrumStatorLimitAmps);
+
+        String r1Key = powerManager.registerTalonFX("Drum", "Right1", Right1, PowerPriority.HIGH, baseLimits, true);
+        powerManager.registerTalonFX("Drum", "Right2", Right2, PowerPriority.HIGH, baseLimits, true);
+        String l1Key = powerManager.registerTalonFX("Drum", "Left1", Left1, PowerPriority.HIGH, baseLimits, true);
+        powerManager.registerTalonFX("Drum", "Left2", Left2, PowerPriority.HIGH, baseLimits, true);
+
+        powerManager.registerPairedMotors(
+            "Drum/RightVsLeft",
+            r1Key,
+            l1Key,
+            false,
+            0.0, // Flywheels are not position-locked, monitor only opposing torque fight
+            20.0,
+            0.35
+        );
+        powerManager.registerLoadShedListener(tier -> activeShedTier = tier);
+    }
+
     @Override
     public void periodic() {
-        Telemetry.log("Drum/Velocity RPS", getVelocityRPS());
-        Telemetry.log("Drum/R1", Right1.getStatorCurrent().getValue());
-        Telemetry.log("Drum/R2", Right2.getStatorCurrent().getValue());
-        Telemetry.log("Drum/L1", Left1.getStatorCurrent().getValue());
-        Telemetry.log("Drum/L2", Left2.getStatorCurrent().getValue());
+        Telemetry.log("Drum/Velocity_RPS", getVelocityRPS());
+        Telemetry.log("Drum/Target_RPS", targetRPS);
+        Telemetry.log("Drum/MotorVoltage_V", getMotorVoltage());
+        Telemetry.log("Drum/R1_Stator_A", Right1.getStatorCurrent().getValueAsDouble());
+        Telemetry.log("Drum/R2_Stator_A", Right2.getStatorCurrent().getValueAsDouble());
+        Telemetry.log("Drum/L1_Stator_A", Left1.getStatorCurrent().getValueAsDouble());
+        Telemetry.log("Drum/L2_Stator_A", Left2.getStatorCurrent().getValueAsDouble());
     }
 
     /** Directly commands output voltage to the master motor. */
     public void setVoltage(double volts) {
+        targetRPS = 0.0;
         Right1.setControl(voltageRequest.withOutput(volts));
     }
 
     /** Commands closed-loop velocity in Rotations Per Second (RPS). */
     public void setVelocityRPS(double targetRPS) {
-        Right1.setControl(velocityRequest.withVelocity(targetRPS));
+        this.targetRPS = targetRPS;
+        if (targetRPS <= 0.0) {
+            Right1.stopMotor();
+        } else {
+            Right1.setControl(velocityRequest.withVelocity(targetRPS));
+        }
+    }
+
+    /**
+     * Continuous default command for idle flywheel spin-up without 50 Hz {@code runOnce} churn.
+     * Automatically sheds idle spin-up during {@link LoadShedTier#CRITICAL} or {@link LoadShedTier#EMERGENCY}.
+     */
+    public Command idleVelocityCommand() {
+        return this.run(() -> {
+            if (activeShedTier.isAtLeast(LoadShedTier.CRITICAL)) {
+                stop();
+            } else {
+                setVelocityRPS(ShooterConstants.IdleShooterSpeed);
+            }
+        }).withName("DrumIdle");
     }
 
     public double getVelocityRPS() {
@@ -90,6 +154,7 @@ public class Drum extends SubsystemBase {
     }
 
     public void stop() {
+        targetRPS = 0.0;
         Right1.stopMotor();
     }
 
@@ -98,16 +163,17 @@ public class Drum extends SubsystemBase {
     // ==========================================
 
     /**
-     * Slowly ramps open-loop voltage by 0.1V/sec.
-     * Note the voltage on Telemetry the moment the drum begins rolling.
+     * Slowly ramps open-loop voltage by 0.1V/sec (0.002V per 20ms cycle).
+     * Resets ramp to 0V on command start.
      */
     public Command findKSCommand() {
-        return this.run(() -> {
-            
-            double nextVolt = testKS + 0.001d;
-            setVoltage(nextVolt);
-            testKS = nextVolt;
-        }).finallyDo(interrupted -> stop());
+        return this.runOnce(() -> testKS = 0.0)
+            .andThen(this.run(() -> {
+                double nextVolt = testKS + 0.002;
+                setVoltage(nextVolt);
+                testKS = nextVolt;
+            }))
+            .finallyDo(interrupted -> stop());
     }
 
     /**
@@ -116,7 +182,7 @@ public class Drum extends SubsystemBase {
      */
     public Command runVoltageCharacterization(double testVolts) {
         return this.run(() -> setVoltage(testVolts))
-                .finallyDo(interrupted -> stop());
+            .finallyDo(interrupted -> stop());
     }
 
     /**
@@ -124,8 +190,9 @@ public class Drum extends SubsystemBase {
      * Formula: kV = (AppliedVolts - kS) / MeasuredRPS
      */
     public static double computeKV(double appliedVolts, double steadyStateRPS, double measuredKS) {
-        if (steadyStateRPS <= 0.01)
+        if (steadyStateRPS <= 0.01) {
             return 0.0;
+        }
         return (appliedVolts - measuredKS) / steadyStateRPS;
     }
 }

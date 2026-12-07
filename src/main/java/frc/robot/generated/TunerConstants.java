@@ -48,27 +48,43 @@ public class TunerConstants {
     // When not Pro-licensed, Fused*/Sync* automatically fall back to Remote*
     private static final SteerFeedbackType kSteerFeedbackType = SteerFeedbackType.FusedCANcoder;
 
+    // Coordinated drivetrain current limits (prevents uncoordinated brownout spikes)
+    public static final double kDriveSupplyCurrentLimitAmps = 55.0;
+    public static final double kDriveSupplyCurrentLowerLimitAmps = 35.0;
+    public static final double kDriveSupplyCurrentLowerTimeSec = 0.8;
+
+    public static final double kSteerSupplyCurrentLimitAmps = 25.0;
+    public static final double kSteerSupplyCurrentLowerLimitAmps = 15.0;
+    public static final double kSteerSupplyCurrentLowerTimeSec = 0.5;
+    public static final double kSteerStatorCurrentLimitAmps = 50.0;
+
     // The stator current at which the wheels start to slip;
     // This needs to be tuned to your individual robot
     private static final Current kSlipCurrent = Amps.of(120);
+
+    public static double getDriveStatorCurrentLimitAmps() {
+        return kSlipCurrent.in(Amps);
+    }
 
     // Initial configs for the drive and steer motors and the azimuth encoder; these cannot be null.
     // Some configs will be overwritten; check the `with*InitialConfigs()` API documentation.
     private static final TalonFXConfiguration driveInitialConfigs = new TalonFXConfiguration()
         .withCurrentLimits(
             new CurrentLimitsConfigs()
-                // Default supply current limit is 70 A, but it can be lowered to avoid brownouts.
-                // Supply current limits can be larger than the breaker current rating.
-                .withSupplyCurrentLimit(Amps.of(70))
+                .withSupplyCurrentLimit(Amps.of(kDriveSupplyCurrentLimitAmps))
                 .withSupplyCurrentLimitEnable(true)
+                .withSupplyCurrentLowerLimit(Amps.of(kDriveSupplyCurrentLowerLimitAmps))
+                .withSupplyCurrentLowerTime(Seconds.of(kDriveSupplyCurrentLowerTimeSec))
         );
     private static final TalonFXConfiguration steerInitialConfigs = new TalonFXConfiguration()
         .withCurrentLimits(
             new CurrentLimitsConfigs()
-                // Swerve azimuth does not require much torque output, so we can set a relatively low
-                // stator current limit to help avoid brownouts without impacting performance.
-                .withStatorCurrentLimit(Amps.of(60))
+                .withStatorCurrentLimit(Amps.of(kSteerStatorCurrentLimitAmps))
                 .withStatorCurrentLimitEnable(true)
+                .withSupplyCurrentLimit(Amps.of(kSteerSupplyCurrentLimitAmps))
+                .withSupplyCurrentLimitEnable(true)
+                .withSupplyCurrentLowerLimit(Amps.of(kSteerSupplyCurrentLowerLimitAmps))
+                .withSupplyCurrentLowerTime(Seconds.of(kSteerSupplyCurrentLowerTimeSec))
         );
     private static final CANcoderConfiguration encoderInitialConfigs = new CANcoderConfiguration();
     // Configs for the Pigeon 2; leave this null to skip applying Pigeon 2 configs

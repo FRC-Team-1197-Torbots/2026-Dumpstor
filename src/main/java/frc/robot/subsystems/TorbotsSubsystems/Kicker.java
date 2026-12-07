@@ -1,16 +1,21 @@
 package frc.robot.subsystems.TorbotsSubsystems;
 
-import org.wpilib.command2.Command;
-import org.wpilib.command2.SubsystemBase;
 import com.ctre.phoenix6.CANBus;
+import com.ctre.phoenix6.StatusCode;
+import com.ctre.phoenix6.configs.CurrentLimitsConfigs;
 import com.ctre.phoenix6.configs.TalonFXConfiguration;
 import com.ctre.phoenix6.controls.Follower;
 import com.ctre.phoenix6.controls.VoltageOut;
 import com.ctre.phoenix6.hardware.TalonFX;
 import com.ctre.phoenix6.signals.MotorAlignmentValue;
 import com.ctre.phoenix6.signals.NeutralModeValue;
-import org.wpilib.telemetry.Telemetry;
 import frc.robot.Constants.ShooterConstants;
+import frc.robot.power.PowerManager;
+import frc.robot.power.PowerPriority;
+import org.wpilib.command2.Command;
+import org.wpilib.command2.SubsystemBase;
+import org.wpilib.driverstation.DriverStationErrors;
+import org.wpilib.telemetry.Telemetry;
 
 public class Kicker extends SubsystemBase {
     private final TalonFX kicker1;
@@ -25,21 +30,48 @@ public class Kicker extends SubsystemBase {
         TalonFXConfiguration commonConfig = new TalonFXConfiguration();
         commonConfig.MotorOutput.NeutralMode = NeutralModeValue.Coast;
 
-        // Basic current limits to prevent brownouts
-        commonConfig.CurrentLimits.SupplyCurrentLimit = 40.0; // Amps drawn from the battery
+        commonConfig.CurrentLimits.SupplyCurrentLimit = ShooterConstants.kKickerSupplyLimitAmps;
         commonConfig.CurrentLimits.SupplyCurrentLimitEnable = true;
-        commonConfig.CurrentLimits.StatorCurrentLimit = 50.0; // Amps applied to the motor
+        commonConfig.CurrentLimits.SupplyCurrentLowerLimit = ShooterConstants.kKickerSupplyLowerLimitAmps;
+        commonConfig.CurrentLimits.SupplyCurrentLowerTime = ShooterConstants.kKickerSupplyLowerTimeSec;
+        commonConfig.CurrentLimits.StatorCurrentLimit = ShooterConstants.kKickerStatorLimitAmps;
         commonConfig.CurrentLimits.StatorCurrentLimitEnable = true;
 
-        kicker1.getConfigurator().apply(commonConfig);
-        kicker2.getConfigurator().apply(commonConfig);
+        applyConfigChecked(kicker1, commonConfig, "Kicker/K1");
+        applyConfigChecked(kicker2, commonConfig, "Kicker/K2");
 
         kicker2.setControl(new Follower(kicker1.getDeviceID(), MotorAlignmentValue.Opposed));
     }
 
+    private static void applyConfigChecked(TalonFX motor, TalonFXConfiguration config, String label) {
+        StatusCode code = motor.getConfigurator().apply(config);
+        if (!code.isOK()) {
+            DriverStationErrors.reportWarning(
+                "Failed to configure " + label + " (ID " + motor.getDeviceID() + "): " + code,
+                false
+            );
+        }
+    }
+
+    /** Registers Kicker motors with {@link PowerManager}. */
+    public void registerWithPowerManager(PowerManager powerManager) {
+        CurrentLimitsConfigs baseLimits = new CurrentLimitsConfigs()
+            .withSupplyCurrentLimitEnable(true)
+            .withSupplyCurrentLimit(ShooterConstants.kKickerSupplyLimitAmps)
+            .withSupplyCurrentLowerLimit(ShooterConstants.kKickerSupplyLowerLimitAmps)
+            .withSupplyCurrentLowerTime(ShooterConstants.kKickerSupplyLowerTimeSec)
+            .withStatorCurrentLimitEnable(true)
+            .withStatorCurrentLimit(ShooterConstants.kKickerStatorLimitAmps);
+
+        powerManager.registerTalonFX("Kicker", "Kicker1", kicker1, PowerPriority.MEDIUM, baseLimits, true);
+        powerManager.registerTalonFX("Kicker", "Kicker2", kicker2, PowerPriority.MEDIUM, baseLimits, true);
+    }
+
+    @Override
     public void periodic() {
-        Telemetry.log("Kicker/K1 Current", kicker1.getStatorCurrent());
-        Telemetry.log("Kicker/K2 Current", kicker2.getStatorCurrent());
+        Telemetry.log("Kicker/K1_StatorCurrent_A", kicker1.getStatorCurrent().getValueAsDouble());
+        Telemetry.log("Kicker/K2_StatorCurrent_A", kicker2.getStatorCurrent().getValueAsDouble());
+        Telemetry.log("Kicker/AppliedVoltage_V", kicker1.getMotorVoltage().getValueAsDouble());
     }
 
     public void setVoltage(double volts) {

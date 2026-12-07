@@ -1,10 +1,8 @@
 package frc.robot.subsystems.TorbotsSubsystems;
 
-import org.wpilib.command2.Command;
-import org.wpilib.command2.Commands;
-import org.wpilib.command2.SubsystemBase;
-import org.wpilib.command2.button.RobotModeTriggers;
 import com.ctre.phoenix6.CANBus;
+import com.ctre.phoenix6.StatusCode;
+import com.ctre.phoenix6.configs.CurrentLimitsConfigs;
 import com.ctre.phoenix6.configs.TalonFXConfiguration;
 import com.ctre.phoenix6.controls.Follower;
 import com.ctre.phoenix6.controls.PositionVoltage;
@@ -14,20 +12,45 @@ import com.ctre.phoenix6.signals.GravityTypeValue;
 import com.ctre.phoenix6.signals.InvertedValue;
 import com.ctre.phoenix6.signals.MotorAlignmentValue;
 import com.ctre.phoenix6.signals.NeutralModeValue;
-
 import frc.robot.Constants.IntakeConstants;
+import frc.robot.power.LoadShedTier;
+import frc.robot.power.PowerManager;
+import frc.robot.power.PowerPriority;
+import org.wpilib.command2.Command;
+import org.wpilib.command2.Commands;
+import org.wpilib.command2.Subsystem;
+import org.wpilib.command2.SubsystemBase;
+import org.wpilib.command2.button.RobotModeTriggers;
+import org.wpilib.driverstation.DriverStationErrors;
+import org.wpilib.telemetry.Telemetry;
 
-// Subsystem will use the two deploy motors to extend the intake and then power the rollers to intake balls
+/**
+ * Intake subsystem managing rack-and-pinion deployment (this subsystem) and intake rollers
+ * ({@link #getRollerSubsystem()}), so agitation and shooting never conflict or lack requirements.
+ */
 public class Intake extends SubsystemBase {
+    private static final double NEUTRAL_MODE_CONFIG_TIMEOUT_SEC = 0.02;
+
+    /** Dedicated subsystem token owning the intake roller motors cleanly. */
+    private final class RollerSubsystem extends SubsystemBase {
+        RollerSubsystem() {
+            super("IntakeRollers");
+        }
+    }
+
     private final TalonFX deploy1;
     private final TalonFX deploy2;
     private final TalonFX roller1;
     private final TalonFX roller2;
 
+    private final RollerSubsystem rollerSubsystem = new RollerSubsystem();
+
     private final VoltageOut voltageRequest = new VoltageOut(0);
     private final PositionVoltage positionRequest = new PositionVoltage(0);
 
     private boolean isDeployed = false;
+    private NeutralModeValue lastNeutralMode = NeutralModeValue.Brake;
+    private volatile LoadShedTier activeShedTier = LoadShedTier.NORMAL;
 
     public Intake() {
         deploy1 = new TalonFX(IntakeConstants.Intake1, new CANBus(IntakeConstants.CANLOOP));
@@ -37,8 +60,8 @@ public class Intake extends SubsystemBase {
 
         TalonFXConfiguration deployConfig = new TalonFXConfiguration();
         deployConfig.MotorOutput.NeutralMode = NeutralModeValue.Brake;
-        
-        // Default PID for deploy (Linear / Rack & Pinion style)
+        deployConfig.MotorOutput.Inverted = InvertedValue.CounterClockwise_Positive;
+
         deployConfig.Slot0.kP = IntakeConstants.KP;
         deployConfig.Slot0.kI = 0.0;
         deployConfig.Slot0.kD = 0.0;
@@ -47,35 +70,32 @@ public class Intake extends SubsystemBase {
         deployConfig.Slot0.kG = 0.0;
         deployConfig.Slot0.GravityType = GravityTypeValue.Elevator_Static;
 
-        // Current limits for deploy to prevent breaking hard stops
-        deployConfig.CurrentLimits.SupplyCurrentLimit = 40.0;
+        deployConfig.CurrentLimits.SupplyCurrentLimit = IntakeConstants.kDeploySupplyLimitAmps;
         deployConfig.CurrentLimits.SupplyCurrentLimitEnable = true;
-        deployConfig.CurrentLimits.StatorCurrentLimit = 30.0;
+        deployConfig.CurrentLimits.SupplyCurrentLowerLimit = IntakeConstants.kDeploySupplyLowerLimitAmps;
+        deployConfig.CurrentLimits.SupplyCurrentLowerTime = IntakeConstants.kDeploySupplyLowerTimeSec;
+        deployConfig.CurrentLimits.StatorCurrentLimit = IntakeConstants.kDeployStatorLimitAmps;
         deployConfig.CurrentLimits.StatorCurrentLimitEnable = true;
 
         TalonFXConfiguration rollerConfig = new TalonFXConfiguration();
         rollerConfig.MotorOutput.NeutralMode = NeutralModeValue.Coast;
-
-        // Basic current limits to prevent brownouts
-        rollerConfig.CurrentLimits.SupplyCurrentLimit = 35.0; // Amps drawn from the battery
+        rollerConfig.CurrentLimits.SupplyCurrentLimit = IntakeConstants.kRollerSupplyLimitAmps;
         rollerConfig.CurrentLimits.SupplyCurrentLimitEnable = true;
-        rollerConfig.CurrentLimits.StatorCurrentLimit = 40.0; // Amps applied to the motor
+        rollerConfig.CurrentLimits.SupplyCurrentLowerLimit = IntakeConstants.kRollerSupplyLowerLimitAmps;
+        rollerConfig.CurrentLimits.SupplyCurrentLowerTime = IntakeConstants.kRollerSupplyLowerTimeSec;
+        rollerConfig.CurrentLimits.StatorCurrentLimit = IntakeConstants.kRollerStatorLimitAmps;
         rollerConfig.CurrentLimits.StatorCurrentLimitEnable = true;
 
-        deployConfig.MotorOutput.Inverted = InvertedValue.CounterClockwise_Positive;
-        deploy1.getConfigurator().apply(deployConfig);
+        applyConfigChecked(deploy1, deployConfig, "Intake/Deploy1");
+        applyConfigChecked(deploy2, deployConfig, "Intake/Deploy2");
+        applyConfigChecked(roller1, rollerConfig, "Intake/Roller1");
+        applyConfigChecked(roller2, rollerConfig, "Intake/Roller2");
 
-        // Invert deploy2 so they can be driven with the same position request
-        deployConfig.MotorOutput.Inverted = InvertedValue.Clockwise_Positive;
-        deploy2.getConfigurator().apply(deployConfig);
-
-        roller1.getConfigurator().apply(rollerConfig);
-        roller2.getConfigurator().apply(rollerConfig);
-
-        // roller2 still follows roller1
+        // Single-master Follower eliminates dual-PID rack fighting while preserving encoder telemetry on deploy2
+        deploy2.setControl(new Follower(deploy1.getDeviceID(), MotorAlignmentValue.Opposed));
         roller2.setControl(new Follower(roller1.getDeviceID(), MotorAlignmentValue.Opposed));
 
-        // Intake deploy neutral mode: Brake when disabled (e.g. placing robot down), Coast when enabled (allows rollback on collision)
+        // Brake when disabled (placing robot down), Coast when enabled (rollback on collision)
         RobotModeTriggers.disabled().onTrue(
             Commands.runOnce(() -> setDeployNeutralMode(NeutralModeValue.Brake)).ignoringDisable(true)
         );
@@ -84,10 +104,68 @@ public class Intake extends SubsystemBase {
         );
     }
 
+    private static void applyConfigChecked(TalonFX motor, TalonFXConfiguration config, String label) {
+        StatusCode code = motor.getConfigurator().apply(config);
+        if (!code.isOK()) {
+            DriverStationErrors.reportWarning(
+                "Failed to configure " + label + " (ID " + motor.getDeviceID() + "): " + code,
+                false
+            );
+        }
+    }
+
+    /** Returns the dedicated subsystem handle controlling the intake rollers. */
+    public Subsystem getRollerSubsystem() {
+        return rollerSubsystem;
+    }
+
+    /** Registers Intake deploy & roller motors and coupled skew monitoring with {@link PowerManager}. */
+    public void registerWithPowerManager(PowerManager powerManager) {
+        CurrentLimitsConfigs deployLimits = new CurrentLimitsConfigs()
+            .withSupplyCurrentLimitEnable(true)
+            .withSupplyCurrentLimit(IntakeConstants.kDeploySupplyLimitAmps)
+            .withSupplyCurrentLowerLimit(IntakeConstants.kDeploySupplyLowerLimitAmps)
+            .withSupplyCurrentLowerTime(IntakeConstants.kDeploySupplyLowerTimeSec)
+            .withStatorCurrentLimitEnable(true)
+            .withStatorCurrentLimit(IntakeConstants.kDeployStatorLimitAmps);
+
+        CurrentLimitsConfigs rollerLimits = new CurrentLimitsConfigs()
+            .withSupplyCurrentLimitEnable(true)
+            .withSupplyCurrentLimit(IntakeConstants.kRollerSupplyLimitAmps)
+            .withSupplyCurrentLowerLimit(IntakeConstants.kRollerSupplyLowerLimitAmps)
+            .withSupplyCurrentLowerTime(IntakeConstants.kRollerSupplyLowerTimeSec)
+            .withStatorCurrentLimitEnable(true)
+            .withStatorCurrentLimit(IntakeConstants.kRollerStatorLimitAmps);
+
+        String d1Key = powerManager.registerTalonFX("IntakeDeploy", "Deploy1", deploy1, PowerPriority.MEDIUM, deployLimits, true);
+        String d2Key = powerManager.registerTalonFX("IntakeDeploy", "Deploy2", deploy2, PowerPriority.MEDIUM, deployLimits, true);
+
+        powerManager.registerTalonFX("IntakeRollers", "Roller1", roller1, PowerPriority.LOW, rollerLimits, true);
+        powerManager.registerTalonFX("IntakeRollers", "Roller2", roller2, PowerPriority.LOW, rollerLimits, true);
+
+        powerManager.registerPairedMotors(
+            "Intake/DeployRack",
+            d1Key,
+            d2Key,
+            false,
+            IntakeConstants.kDeployMaxSkewRots,
+            15.0,
+            0.35
+        );
+        powerManager.registerLoadShedListener(tier -> activeShedTier = tier);
+    }
+
     @Override
     public void periodic() {
-        // Telemetry for tuning and debugging
-        // Telemetry.log("Intake/Deploy Position (rots)", deploy1.getPosition().getValueAsDouble());
+        double pos1 = deploy1.getPosition().getValueAsDouble();
+        double pos2 = -deploy2.getPosition().getValueAsDouble();
+        Telemetry.log("Intake/Deploy1_Pos_Rots", pos1);
+        Telemetry.log("Intake/Deploy2_Pos_Rots", pos2);
+        Telemetry.log("Intake/DeploySkew_Rots", Math.abs(pos1 - pos2));
+        Telemetry.log("Intake/IsDeployed", isDeployed);
+        Telemetry.log("Intake/Deploy1_Stator_A", deploy1.getStatorCurrent().getValueAsDouble());
+        Telemetry.log("Intake/Deploy2_Stator_A", deploy2.getStatorCurrent().getValueAsDouble());
+        Telemetry.log("Intake/Roller1_Stator_A", roller1.getStatorCurrent().getValueAsDouble());
     }
 
     // ==========================================
@@ -99,17 +177,14 @@ public class Intake extends SubsystemBase {
 
     public void setDeployVoltage(double volts) {
         deploy1.setControl(voltageRequest.withOutput(volts));
-        deploy2.setControl(voltageRequest.withOutput(volts));
     }
 
     public void setDeployPosition(double positionRots) {
         deploy1.setControl(positionRequest.withPosition(positionRots));
-        deploy2.setControl(positionRequest.withPosition(positionRots));
     }
 
     public void stopDeploy() {
         deploy1.stopMotor();
-        deploy2.stopMotor();
     }
 
     public Command runDeployCommand(double volts) {
@@ -120,31 +195,25 @@ public class Intake extends SubsystemBase {
         return this.run(() -> setDeployPosition(positionRots));
     }
 
-    
-
-    /**
-     * Toggles the intake deploy between stowed (0.0 rots) and deployed (kDeployTargetRots).
-     * Since we configured Stator Current Limits (30A), if the intake hits the hard stops 
-     * before reaching the exact rotations, the motor will safely stall and hold position 
-     * without burning out or breaking the mechanism.
-     */
+    /** Toggles the intake deploy between stowed (0.0 rots) and deployed (kDeployTargetRots). */
     public Command toggleDeployCommand() {
         return this.runOnce(() -> {
             isDeployed = !isDeployed;
-            if (isDeployed) {
-                setDeployPosition(IntakeConstants.kDeployTargetRots);
-            } else {
-                setDeployPosition(0.0);
-            }
+            setDeployPosition(isDeployed ? IntakeConstants.kDeployTargetRots : 0.0);
         });
     }
 
     public Command deployIntakeCommand() {
-        return this.runOnce(() -> {
-            isDeployed = true;
-            setDeployPosition(IntakeConstants.kDeployTargetRots);
-            setRollerVoltage(IntakeConstants.kIntakeRollerVoltage);
-        });
+        return Commands.parallel(
+            this.runOnce(() -> {
+                isDeployed = true;
+                setDeployPosition(IntakeConstants.kDeployTargetRots);
+            }),
+            Commands.runOnce(
+                () -> setRollerVoltage(IntakeConstants.kIntakeRollerVoltage),
+                rollerSubsystem
+            )
+        );
     }
 
     public Command retractIntakeCommand() {
@@ -156,12 +225,19 @@ public class Intake extends SubsystemBase {
 
     /**
      * Moves the intake halfway in while held, and back out when released.
-     * Does NOT require the Intake subsystem so it can be used while shooting.
+     * Requires the {@code Intake} deploy subsystem while leaving {@link #getRollerSubsystem()}
+     * free so {@code ShootCommand} can run concurrently without conflict.
      */
     public Command operatorAgitateCommand() {
-        return org.wpilib.command2.Commands.runEnd(
-            () -> setDeployPosition(IntakeConstants.kDeployTargetRots / 2.0),
-            () -> setDeployPosition(IntakeConstants.kDeployTargetRots)
+        return this.runEnd(
+            () -> {
+                isDeployed = true;
+                setDeployPosition(IntakeConstants.kDeployTargetRots / 2.0);
+            },
+            () -> {
+                isDeployed = true;
+                setDeployPosition(IntakeConstants.kDeployTargetRots);
+            }
         );
     }
 
@@ -171,31 +247,35 @@ public class Intake extends SubsystemBase {
     }
 
     /**
-     * Drives both sides of the intake gently into the extended hard stop 
+     * Drives both sides of the intake gently into the extended hard stop
      * to square the mechanism, then sets the encoders to the max extension.
      */
     public Command squareIntakeCommand() {
-        return this.run(() -> {
-            setDeployVoltage(6); // Gently drive forwards into extended hard stop
-        }).withTimeout(0.75) // Wait for both sides to hit and stall
-        .andThen(() -> {
-            stopDeploy();
-            deploy1.setPosition(IntakeConstants.kDeployTargetRots);
-            deploy2.setPosition(IntakeConstants.kDeployTargetRots);
-            isDeployed = true;
-        });
+        return this.run(() -> setDeployVoltage(6.0))
+            .withTimeout(0.75)
+            .andThen(this.runOnce(() -> {
+                deploy1.setPosition(IntakeConstants.kDeployTargetRots);
+                deploy2.setPosition(-IntakeConstants.kDeployTargetRots);
+                isDeployed = true;
+                setDeployPosition(IntakeConstants.kDeployTargetRots);
+            }));
     }
 
     public void setDeployNeutralMode(NeutralModeValue mode) {
-        deploy1.configNeutralMode(mode);
-        deploy2.configNeutralMode(mode);
+        if (mode == lastNeutralMode) {
+            return;
+        }
+        lastNeutralMode = mode;
+        deploy1.configNeutralMode(mode, NEUTRAL_MODE_CONFIG_TIMEOUT_SEC);
+        deploy2.configNeutralMode(mode, NEUTRAL_MODE_CONFIG_TIMEOUT_SEC);
     }
 
     // ==========================================
     // ROLLER CONTROL
     // ==========================================
     public void setRollerVoltage(double volts) {
-        roller1.setControl(voltageRequest.withOutput(volts));
+        double effectiveVolts = activeShedTier == LoadShedTier.EMERGENCY ? 0.0 : volts;
+        roller1.setControl(voltageRequest.withOutput(effectiveVolts));
     }
 
     public void stopRollers() {
@@ -203,13 +283,10 @@ public class Intake extends SubsystemBase {
     }
 
     public Command runRollersCommand(double volts) {
-        return this.run(() -> setRollerVoltage(volts)).finallyDo(interrupted -> stopRollers());
+        return Commands.run(() -> setRollerVoltage(volts), rollerSubsystem)
+            .finallyDo(interrupted -> stopRollers());
     }
 
-    /**
-     * Runs the rollers at a typical FRC intake speed.
-     * Often teams aim for a surface speed 2x-3x the robot's drivetrain speed (the "touch it, own it" principle).
-     */
     public Command intakeGamePieceCommand() {
         return runRollersCommand(IntakeConstants.kIntakeRollerVoltage);
     }
@@ -218,23 +295,15 @@ public class Intake extends SubsystemBase {
         return runRollersCommand(IntakeConstants.kEjectRollerVoltage);
     }
 
-    /**
-     * Pulses the intake rollers rapidly between reverse and off to shake loose 
-     * a jammed piece without fully ejecting it out of the robot's area.
-     */
     public Command pulseIntakeCommand() {
-        return org.wpilib.command2.Commands.sequence(
+        return Commands.sequence(
             runRollersCommand(IntakeConstants.kPulseReverseVoltage).withTimeout(0.2),
-            org.wpilib.command2.Commands.waitSeconds(0.1),
+            Commands.waitSeconds(0.1),
             runRollersCommand(IntakeConstants.kPulseReverseVoltage).withTimeout(0.2),
-            org.wpilib.command2.Commands.waitSeconds(0.1)
+            Commands.waitSeconds(0.1)
         ).repeatedly();
     }
 
-    /**
-     * Slowly runs the intake forward in case the piece is slipping and needs 
-     * to grab gently without binding up.
-     */
     public Command slowIntakeCommand() {
         return runRollersCommand(IntakeConstants.kSlowIntakeVoltage);
     }

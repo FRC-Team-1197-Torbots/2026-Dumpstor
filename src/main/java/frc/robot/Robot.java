@@ -5,10 +5,12 @@
 package frc.robot;
 
 import com.ctre.phoenix6.HootAutoReplay;
-
-import org.wpilib.framework.TimedRobot;
+import com.ctre.phoenix6.SignalLogger;
 import org.wpilib.command2.Command;
 import org.wpilib.command2.CommandScheduler;
+import org.wpilib.framework.TimedRobot;
+import org.wpilib.system.DataLogManager;
+import org.wpilib.telemetry.Telemetry;
 
 public class Robot extends TimedRobot {
     private Command m_autonomousCommand;
@@ -21,17 +23,34 @@ public class Robot extends TimedRobot {
         .withJoystickReplay();
 
     public Robot() {
+        // Start WPILib DataLogManager & CTRE SignalLogger before constructing subsystems
+        DataLogManager.start();
+        DataLogManager.logNetworkTables(true);
+        DataLogManager.logConsoleOutput(true);
+        SignalLogger.enableAutoLogging(true);
+        SignalLogger.start();
+
         m_robotContainer = new RobotContainer();
+        logModeTransition("BOOT");
+    }
+
+    private static void logModeTransition(String mode) {
+        DataLogManager.log("Robot mode -> " + mode);
+        Telemetry.log("Robot/Mode", mode);
+        SignalLogger.writeString("Robot/Mode", mode);
     }
 
     @Override
     public void robotPeriodic() {
         m_timeAndJoystickReplay.update();
-        CommandScheduler.getInstance().run(); 
+        m_robotContainer.getPowerManager().periodic();
+        CommandScheduler.getInstance().run();
     }
 
     @Override
-    public void disabledInit() {}
+    public void disabledInit() {
+        logModeTransition("DISABLED");
+    }
 
     @Override
     public void disabledPeriodic() {}
@@ -41,6 +60,7 @@ public class Robot extends TimedRobot {
 
     @Override
     public void autonomousInit() {
+        logModeTransition("AUTONOMOUS");
         m_autonomousCommand = m_robotContainer.getAutonomousCommand();
 
         if (m_autonomousCommand != null) {
@@ -56,6 +76,7 @@ public class Robot extends TimedRobot {
 
     @Override
     public void teleopInit() {
+        logModeTransition("TELEOP");
         if (m_autonomousCommand != null) {
             CommandScheduler.getInstance().cancel(m_autonomousCommand);
         }
